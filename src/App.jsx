@@ -7,7 +7,7 @@ import autoTable from 'jspdf-autotable';
 
 // --- 0. MOTOR DE CÁLCULO (SIN CAMBIOS) ---
 const calculateMasonryResults = (data) => {
-    const { L, H, t, fm, vm, fy, castilloB, castilloAs, shearType, sh, shearDiam, fyh, loads } = data;
+    const { L, H, t, fm, vm, fy, castilloB, castilloAs, sh, shearDiam, fyh, loads, fan = 1 } = data;
 
     const FR_cortante = 0.7;
     const FR_compresion = 0.6;
@@ -64,20 +64,22 @@ const calculateMasonryResults = (data) => {
         
         let f = ratioHL <= 0.2 ? 1.5 : (ratioHL >= 1.0 ? 1.0 : 1.5 - 0.625 * (ratioHL - 0.2));
         let VmR_kg = 0;
+        let vmr_val = 0;
+        let vmr_limit = 0;
         
         if (!isTension) {
-            const val = FR_cortante * (0.5 * vm * At + 0.3 * Pu_v_kg) * f;
-            const limit = 1.5 * FR_cortante * vm * At;
-            VmR_kg = Math.min(val, limit);
+            vmr_val = FR_cortante * (0.5 * vm * At + 0.3 * Pu_v_kg) * f;
+            vmr_limit = 1.5 * FR_cortante * vm * At;
+            VmR_kg = Math.min(vmr_val, vmr_limit);
         }
 
         let ph = 0;
         let av_unit = (Math.PI * Math.pow(shearDiam, 2)) / 4; 
         ph = av_unit / (sh * t);
-        let ph_fyh = Math.min(ph * fyh,0.1 * fm * 1);
+        let ph_fyh = Math.min(ph * fyh, 0.1 * fm * fan);
         if(av_unit === 0) ph_fyh = 0;
 
-        let k0 = ratioHL <= 1.0 ? 1.3 : 1.0;
+        let k0 = ratioHL <= 1.0 ? 1.3 :(ratioHL >= 1.5? 1.0:1.3-0.6*(ratioHL-1));
         let k1 = 1 - 0.045 * ph_fyh;
         let ns = fm >= 90 ? 0.75 : (fm <= 60 ? 0.55 : 0.55 + ((fm-60)/30)*0.20);
         
@@ -122,9 +124,9 @@ const calculateMasonryResults = (data) => {
             id: load.id, name: load.name, 
             Vu: Math.abs(load.vu), VR: VR_total, VmR: VmR_kg / 1000, VsR: VsR_kg / 1000,
             shearRatio, shearStatus: shearRatio <= 1 ? 'OK' : 'FALLA',
-            Pu: load.pu, Mu: Math.abs(load.mu), M_cap,
+            Pu: load.pu, Pu_v: load.pu_v, Mu: Math.abs(load.mu), M_cap,
             pmRatio, pmStatus,
-            details: { f, n, ph_fyh }
+            details: { f, n, ph_fyh, k0, k1, ns, ph, Pu_v_kg, isTension, vmr_val, vmr_limit }
         };
     });
 
@@ -159,6 +161,7 @@ const App = () => {
   const [sh, setSh] = useState(40);
   const [shearDiam, setShearDiam] = useState(0.4);
   const [fyh, setFyh] = useState(4200);
+  const [fan, setFan] = useState(1);
 
   // Cargas
   const [loads, setLoads] = useState([
@@ -177,8 +180,9 @@ const App = () => {
 
     const reader = new FileReader();
     reader.onload = (evt) => {
-        const bstr = evt.target.result;
-        const wb = XLSX.read(bstr, { type: 'binary' });
+      try {
+        const data = new Uint8Array(evt.target.result);
+        const wb = XLSX.read(data, { type: 'array' });
 
         const wsMuros = wb.Sheets["Muros"];
         if (!wsMuros) { alert("No se encontró la hoja 'Muros'"); return; }
@@ -191,10 +195,10 @@ const App = () => {
             id: row.ID,
             L: Number(row.L), H: Number(row.H), t: Number(row.t),
             fm: Number(row.fm), vm: Number(row.vm), fy: Number(row.fy),
-            castilloB: Number(row.CastilloB), castilloH: Number(row.CastilloH), castilloAs: Number(row.CastilloAs),
-            shearType: row.ShearType === 'malla' ? 'mesh' : 'bars',
-            sh: Number(row.Sh), shearDiam: Number(row.Diam), fyh: Number(row.Fyh),
-            loads: dataCargas.filter(c => c.WallID == row.ID).map((c, i) => ({
+            castilloB: Number(row.CastilloB || 15), castilloH: Number(row.CastilloH || 15), castilloAs: Number(row.CastilloAs || 2.85),
+            shearType: String(row.ShearType).toLowerCase() === 'malla' ? 'mesh' : 'bars',
+            sh: Number(row.Sh || 40), shearDiam: Number(row.Diam || 0.4), fyh: Number(row.Fyh || 4200), fan: Number(row.Fan !== undefined ? row.Fan : 1),
+            loads: dataCargas.filter(c => String(c.WallID) === String(row.ID)).map((c, i) => ({
                 id: i,
                 name: c.Name || `Carga ${i+1}`,
                 pu: Number(c.P_flex || 0),
@@ -209,8 +213,13 @@ const App = () => {
             setDbMode(true);
             loadWallData(processedWalls[0]);
         }
+      } catch (error) {
+        console.error("Error al procesar el archivo:", error);
+        alert("Ocurrió un error al leer el archivo. Verifica que sea un Excel válido.");
+      }
     };
-    reader.readAsBinaryString(file);
+    reader.readAsArrayBuffer(file);
+    e.target.value = null; // Permite cargar el mismo archivo varias veces
   };
 
   const loadWallData = (wall) => {
@@ -218,7 +227,7 @@ const App = () => {
       setL(wall.L); setH(wall.H); setT(wall.t);
       setFm(wall.fm); setVm(wall.vm); setFy(wall.fy);
       setCastilloB(wall.castilloB); setCastilloH(wall.castilloH); setCastilloAs(wall.castilloAs);
-      setShearType(wall.shearType); setSh(wall.sh); setShearDiam(wall.shearDiam); setFyh(wall.fyh);
+      setShearType(wall.shearType); setSh(wall.sh); setShearDiam(wall.shearDiam); setFyh(wall.fyh); setFan(wall.fan !== undefined ? wall.fan : 1);
       setLoads(wall.loads);
   };
 
@@ -236,7 +245,7 @@ const App = () => {
                   ...wall,
                   L, H, t, fm, vm, fy,
                   castilloB, castilloH, castilloAs,
-                  shearType, sh, shearDiam, fyh,
+                  shearType, sh, shearDiam, fyh, fan,
                   loads
               };
           }
@@ -253,7 +262,7 @@ const App = () => {
           ID: w.id, L: w.L, H: w.H, t: w.t, fm: w.fm, vm: w.vm, fy: w.fy,
           CastilloB: w.castilloB, CastilloH: w.castilloH, CastilloAs: w.castilloAs,
           ShearType: w.shearType === 'mesh' ? 'malla' : 'varilla',
-          Sh: w.sh, Diam: w.shearDiam, Fyh: w.fyh
+          Sh: w.sh, Diam: w.shearDiam, Fyh: w.fyh, Fan: w.fan !== undefined ? w.fan : 1
       }));
 
       const dataCargas = [];
@@ -567,8 +576,10 @@ const App = () => {
         const minP = Math.min(...diagramP, ...loadP, -5); 
         const rangeX = maxM;
         const rangeY = maxP - minP;
+        // eslint-disable-next-line react-hooks/set-state-in-effect
         setGraphDomain({ x: [-rangeX * 0.1, maxM + rangeX * 0.1], y: [minP - rangeY * 0.1, maxP + rangeY * 0.1] });
     }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [results.interactionData]);
 
   const handleGraphWheel = (e) => {
@@ -635,13 +646,11 @@ const App = () => {
   };
 
   // --- MODAL GLOBAL ---
-  const GlobalReportModal = () => {
-      const globalData = useMemo(() => {
-          return wallsDB.map(w => {
-              const calc = calculateMasonryResults(w);
-              return { ...w, ...calc };
-          });
-      }, [wallsDB]);
+  const renderGlobalReportModal = () => {
+      const globalData = wallsDB.map(w => {
+          const calc = calculateMasonryResults(w);
+          return { ...w, ...calc };
+      });
 
       return (
           <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
@@ -738,7 +747,7 @@ const App = () => {
             </div>
         </div>
       </header>
-      {showGlobalReport && <GlobalReportModal />}
+      {showGlobalReport && renderGlobalReportModal()}
       <div className="flex flex-1 overflow-hidden relative">
         {isSidebarOpen && (
             <div className="fixed inset-0 bg-black/50 z-30 md:hidden" onClick={()=>setIsSidebarOpen(false)}></div>
@@ -798,7 +807,8 @@ const App = () => {
                     <div className="grid grid-cols-2 gap-2">
                         <InputGroup label="Sep. S" val={sh} set={setSh} />
                         <InputGroup label={shearType==='bars'?'Diám.':'Calibre'} val={shearDiam} set={setShearDiam} />
-                        <InputGroup label="fyh (kg/cm²)" val={fyh} set={setFyh} colSpan={2} />
+                        <InputGroup label="fyh (kg/cm²)" val={fyh} set={setFyh} />
+                        <InputGroup label="Factor fan" val={fan} set={setFan} />
                     </div>
                 </Section>
                 <Section title="Cargas (Ton, Tm)" icon={<FileText size={14}/>}>
@@ -935,16 +945,42 @@ const App = () => {
                                         </div>
                                     </div>
                                     <div className="grid grid-cols-3 gap-2 text-xs font-mono bg-slate-50 p-2 rounded border border-slate-100 mb-2">
-                                        <div><p className="text-slate-400 text-[9px]">P (Corte)</p><p className="font-bold">{res.Pu.toFixed(1)}</p></div>
+                                        <div><p className="text-slate-400 text-[9px]">P (Corte)</p><p className="font-bold">{res.Pu_v.toFixed(1)}</p></div>
                                         <div><p className="text-slate-400 text-[9px]">Vu (Act)</p><p className="font-bold">{res.Vu.toFixed(2)}</p></div>
                                         <div><p className="text-slate-400 text-[9px]">VR (Res)</p><p className="font-bold text-blue-600">{res.VR.toFixed(2)}</p></div>
                                     </div>
-                                    <div className="text-[10px] text-slate-500 font-mono bg-amber-50/50 p-2 rounded border border-amber-100/50">
-                                        <div className="flex justify-between border-b border-amber-200/50 pb-1 mb-1">
-                                            <span>VmR (Mamp.)</span><span className="font-bold">{res.VmR.toFixed(2)}</span>
+                                    <div className="text-[10px] text-slate-500 font-mono bg-amber-50/50 p-2 rounded border border-amber-100/50 flex flex-col gap-1.5">
+                                        <div>
+                                            <div className="flex justify-between border-b border-amber-200/50 pb-0.5">
+                                                <span className="font-semibold">VmR (Mamp.)</span><span className="font-bold">{res.VmR.toFixed(2)}</span>
+                                            </div>
+                                            <p className="text-[8px] mt-1 text-slate-400 leading-tight">
+                                                {res.details.isTension ? (
+                                                    <>
+                                                        VmR = 0 (Muro en tensión)<br/>
+                                                        = 0
+                                                    </>
+                                                ) : res.details.vmr_val > res.details.vmr_limit ? (
+                                                    <>
+                                                        VmR = 1.5 F_R v_m A_t<br/>
+                                                        = 1.5(0.7)({vm.toFixed(1)})({results.At.toFixed(1)}) / 1000
+                                                    </>
+                                                ) : (
+                                                    <>
+                                                        VmR = F_R (0.5 v_m * A_t + 0.3 P) f<br/>
+                                                        = 0.7(0.5({vm.toFixed(1)})({results.At.toFixed(1)}) + 0.3({Math.abs(res.details.Pu_v_kg || 0).toFixed(0)}))({res.details.f.toFixed(2)}) / 1000
+                                                    </>
+                                                )}
+                                            </p>
                                         </div>
-                                        <div className="flex justify-between">
-                                            <span>VsR (Acero)</span><span className="font-bold">{res.VsR.toFixed(2)}</span>
+                                        <div>
+                                            <div className="flex justify-between border-b border-amber-200/50 pb-0.5">
+                                                <span className="font-semibold">VsR (Acero)</span><span className="font-bold">{res.VsR.toFixed(2)}</span>
+                                            </div>
+                                            <p className="text-[8px] mt-1 text-slate-400 leading-tight">
+                                                VsR = F_R * η * p_h f_yh * A_t<br/>
+                                                = 0.7({res.details.n.toFixed(2)})({res.details.ph_fyh.toFixed(1)})({results.At.toFixed(1)}) / 1000
+                                            </p>
                                         </div>
                                     </div>
                                 </div>
@@ -965,9 +1001,10 @@ const App = () => {
                                 <thead className="bg-slate-100 text-slate-500 font-bold sticky top-0 z-10 shadow-sm">
                                     <tr>
                                         <th className="p-2 border border-slate-200 text-left bg-slate-100">Carga</th>
-                                        <th className="p-2 border border-slate-200 text-center bg-slate-100 hidden sm:table-cell">Pu</th>
+                                        <th className="p-2 border border-slate-200 text-center bg-slate-100 hidden sm:table-cell">Pu (Flex)</th>
                                         <th className="p-2 border border-slate-200 text-center bg-slate-100 hidden sm:table-cell">Mu</th>
                                         <th className="p-2 border border-slate-200 text-center bg-slate-100">Ratio P-M</th>
+                                        <th className="p-2 border border-slate-200 text-center bg-slate-100 hidden sm:table-cell">Pu (Corte)</th>
                                         <th className="p-2 border border-slate-200 text-center bg-slate-100 hidden sm:table-cell">Vu</th>
                                         <th className="p-2 border border-slate-200 text-center bg-slate-100">Ratio V</th>
                                         <th className="p-2 border border-slate-200 text-center bg-slate-100">Estado</th>
@@ -986,6 +1023,7 @@ const App = () => {
                                                         {r.pmRatio.toFixed(2)}
                                                     </span>
                                                 </td>
+                                                <td className="p-2 border border-slate-200 text-right font-mono hidden sm:table-cell">{r.Pu_v.toFixed(1)}</td>
                                                 <td className="p-2 border border-slate-200 text-right font-mono hidden sm:table-cell">{r.Vu.toFixed(1)}</td>
                                                 <td className="p-2 border border-slate-200 text-center">
                                                     <span className={`px-1.5 py-0.5 rounded ${r.shearRatio > 1 ? 'bg-red-100 text-red-700' : 'bg-green-100 text-green-700'} font-bold`}>
@@ -1026,6 +1064,7 @@ const InputGroup = ({ label, val, set, colSpan=1, help, readOnly }) => (
             value={val} 
             onChange={e => set(parseFloat(e.target.value))} 
             className={`w-full border border-slate-200 p-2 rounded text-xs font-medium focus:outline-none focus:ring-2 focus:ring-orange-500 transition-all bg-white text-slate-700`}
+            readOnly={readOnly}
         />
         {help && <p className="text-[9px] text-slate-400 mt-0.5 leading-tight">{help}</p>}
     </div>
